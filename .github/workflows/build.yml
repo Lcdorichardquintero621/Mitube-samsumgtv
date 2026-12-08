@@ -1,0 +1,51 @@
+name: Build Servidor
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Compilar servidor
+        working-directory: server
+        run: gradle installDist --no-daemon --stacktrace
+
+      - name: Comprimir version que necesita Java
+        shell: pwsh
+        run: Compress-Archive -Path server/build/install/mitube-server -DestinationPath MiTube-Servidor-Java.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MiTube-Servidor-Java
+          path: MiTube-Servidor-Java.zip
+
+      - name: Crear version con Java incluido
+        shell: pwsh
+        run: |
+          jpackage --type app-image `
+            --input server/build/install/mitube-server/lib `
+            --main-jar mitube-server-1.0.jar `
+            --main-class MainKt `
+            --name MiTubeServidor `
+            --dest dist `
+            --win-console
+          Compress-Archive -Path dist/MiTubeServidor -DestinationPath MiTube-Servidor.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MiTube-Servidor
+          path: MiTube-Servidor.zip
