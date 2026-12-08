@@ -210,21 +210,59 @@
     state.infoTimer = setTimeout(function () { $('pinfo').className = 'hidden'; }, 4000);
   }
 
-  function openPlayer(title, src) {
+  var hlsInstance = null;
+
+  function destroyHls() {
+    if (hlsInstance) {
+      try { hlsInstance.destroy(); } catch (e) {}
+      hlsInstance = null;
+    }
+  }
+
+  function failPlayback(msg) {
+    var mode = state.mode || '?';
+    closePlayer();
+    setStatus('No se pudo reproducir (' + mode + '): ' + msg);
+  }
+
+  function startPlayback(src, mode) {
     var v = $('v');
+    destroyHls();
+    state.mode = mode;
+    if (mode === 'hls') {
+      if (v.canPlayType && v.canPlayType('application/vnd.apple.mpegurl')) {
+        v.src = src;
+      } else if (window.Hls && window.Hls.isSupported()) {
+        hlsInstance = new window.Hls();
+        hlsInstance.on(window.Hls.Events.ERROR, function (evt, d) {
+          if (d && d.fatal) { failPlayback('HLS ' + (d.details || '')); }
+        });
+        hlsInstance.loadSource(src);
+        hlsInstance.attachMedia(v);
+      } else {
+        failPlayback('este navegador no reproduce HLS y no cargó hls.js');
+        return false;
+      }
+    } else {
+      v.src = src;
+    }
+    var p = v.play();
+    if (p && p.catch) { p.catch(function () {}); }
+    return true;
+  }
+
+  function openPlayer(title, src, mode) {
     state.lastFocus = document.activeElement;
     state.playerOpen = true;
     $('player').className = '';
     $('ptitle').textContent = title;
-    v.src = src;
-    v.load();
-    var p = v.play();
-    if (p && p.catch) { p.catch(function () {}); }
     showInfo();
+    startPlayback(src, mode);
   }
 
   function closePlayer() {
     var v = $('v');
+    destroyHls();
     try { v.pause(); } catch (e) {}
     v.removeAttribute('src');
     try { v.load(); } catch (e2) {}
@@ -243,7 +281,7 @@
       state.related = data.related || [];
       state.played[item.url] = true;
       addHistory(item);
-      openPlayer(data.title || item.title, data.stream);
+      openPlayer(data.title || item.title, data.stream, data.mode);
     });
   }
 
@@ -261,13 +299,9 @@
       state.related = data.related || [];
       state.played[next.url] = true;
       addHistory(next);
-      var v = $('v');
       $('ptitle').textContent = data.title || next.title;
-      v.src = data.stream;
-      v.load();
-      var p = v.play();
-      if (p && p.catch) { p.catch(function () {}); }
       showInfo();
+      startPlayback(data.stream, data.mode);
     });
   }
 
@@ -365,8 +399,8 @@
     });
     v.addEventListener('error', function () {
       if (!state.playerOpen) { return; }
-      closePlayer();
-      setStatus('No se pudo reproducir este vídeo');
+      var code = v.error ? v.error.code : '?';
+      failPlayback('error del reproductor ' + code);
     });
     v.addEventListener('timeupdate', function () {
       if ($('pinfo').className === '') {

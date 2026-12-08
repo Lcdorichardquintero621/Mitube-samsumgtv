@@ -9,10 +9,13 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.URI
 import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Date
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -20,6 +23,10 @@ import java.util.concurrent.Executors
 private const val VERSION = "1.0"
 private const val UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
+
+private fun log(msg: String) {
+    println("[" + SimpleDateFormat("HH:mm:ss").format(Date()) + "] " + msg)
+}
 
 // ---------------------------------------------------------------- JSON a mano
 private fun q(s: String?): String {
@@ -128,7 +135,8 @@ private fun searchJson(query: String): String {
 private class Resolved(
     val url: String,
     val mime: String,
-    val proxied: Boolean,
+    val mode: String,
+    val label: String,
     val title: String,
     val related: List<StreamInfoItem>,
     val expires: Long
@@ -143,17 +151,31 @@ private fun resolve(videoUrl: String): Resolved {
 
     val info = StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
     val related = info.relatedItems.filterIsInstance<StreamInfoItem>()
-    // La TV reproduce mejor MP4 (H.264 + AAC) con audio y vídeo juntos
+    val hls = info.hlsUrl
+    log(
+        "vídeo \"" + info.name + "\": audio+vídeo=" + info.videoStreams.size +
+            ", solo vídeo=" + info.videoOnlyStreams.size +
+            ", solo audio=" + info.audioStreams.size +
+            ", hls=" + (if (hls.isNullOrEmpty()) "no" else "sí")
+    )
+    // Lo mejor para la TV: MP4 (H.264 + AAC) con audio y vídeo juntos
     val mp4 = info.videoStreams.filter { it.format == MediaFormat.MPEG_4 }.maxByOrNull { it.height }
     val best = mp4 ?: info.videoStreams.maxByOrNull { it.height }
     val expires = now + 30 * 60 * 1000L
     val r = if (best != null) {
-        Resolved(best.content, best.format?.mimeType ?: "video/mp4", true, info.name, related, expires)
+        Resolved(
+            best.content, best.format?.mimeType ?: "video/mp4", "mp4",
+            best.height.toString() + "p", info.name, related, expires
+        )
+    } else if (!hls.isNullOrEmpty()) {
+        Resolved(hls, "application/vnd.apple.mpegurl", "hls", "auto", info.name, related, expires)
     } else {
-        val hls = info.hlsUrl
-        if (hls.isNullOrEmpty()) error("No hay stream reproducible")
-        Resolved(hls, "application/vnd.apple.mpegurl", false, info.name, related, expires)
+        error(
+            "YouTube no entregó un formato reproducible (audio+vídeo=" + info.videoStreams.size +
+                ", hls=no)"
+        )
     }
+    log("  -> modo " + r.mode + " " + r.label)
     resolvedCache[videoUrl] = r
     return r
 }
@@ -161,9 +183,10 @@ private fun resolve(videoUrl: String): Resolved {
 private fun videoJson(videoUrl: String): String {
     val r = resolve(videoUrl)
     val streamPath =
-        if (r.proxied) "/stream?url=" + URLEncoder.encode(videoUrl, "UTF-8") else r.url
-    return "{\"title\":" + q(r.title) + ",\"stream\":" + q(streamPath) +
-        ",\"related\":" + itemsJson(r.related) + "}"
+        if (r.mode == "mp4") "/stream?url=" + URLEncoder.encode(videoUrl, "UTF-8")
+        else "/hls?u=" + URLEncoder.encode(r.url, "UTF-8")
+    return "{\"title\":" + q(r.title) + ",\"mode\":" + q(r.mode) + ",\"label\":" + q(r.label) +
+        ",\"stream\":" + q(streamPath) + ",\"related\":" + itemsJson(r.related) + "}"
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -214,23 +237,20 @@ private fun serveStatic(ex: HttpExchange, path: String) {
     send(ex, 200, contentType(name), bytes)
 }
 
-private fun handleStream(ex: HttpExchange, videoUrl: String) {
-    val r = resolve(videoUrl)
-    val conn = URL(r.url).openConnection() as HttpURLConnection
+private fun openUpstream(ex: HttpExchange, target: String): HttpURLConnection {
+    val conn = URL(target).openConnection() as HttpURLConnection
     conn.connectTimeout = 15000
     conn.readTimeout = 30000
     conn.setRequestProperty("User-Agent", UA)
     val range = ex.requestHeaders.getFirst("Range")
     if (range != null) conn.setRequestProperty("Range", range)
+    return conn
+}
 
-    val code = conn.responseCode
-    if (code >= 400) {
-        resolvedCache.remove(videoUrl)
-        sendJson(ex, "{\"error\":\"YouTube respondió $code\"}", 502)
-        return
-    }
+private fun pipeUpstream(ex: HttpExchange, conn: HttpURLConnection, code: Int, mimeFallback: String) {
     val h = ex.responseHeaders
-    h.add("Content-Type", r.mime)
+    val ctype = conn.contentType
+    h.add("Content-Type", if (ctype.isNullOrEmpty()) mimeFallback else ctype)
     h.add("Accept-Ranges", "bytes")
     h.add("Access-Control-Allow-Origin", "*")
     val contentRange = conn.getHeaderField("Content-Range")
@@ -240,23 +260,103 @@ private fun handleStream(ex: HttpExchange, videoUrl: String) {
     try {
         conn.inputStream.use { input -> input.copyTo(ex.responseBody, 64 * 1024) }
     } catch (e: IOException) {
-        // la TV cerró la conexión (por ejemplo al saltar en el vídeo): es normal
+        // la TV o el navegador cerró la conexión (por ejemplo al saltar en el vídeo): es normal
     }
 }
 
-private fun handle(ex: HttpExchange) {
+private fun handleStream(ex: HttpExchange, videoUrl: String) {
+    val r = resolve(videoUrl)
+    val conn = openUpstream(ex, r.url)
+    val code = conn.responseCode
+    if (code >= 400) {
+        resolvedCache.remove(videoUrl)
+        log("stream: YouTube respondió " + code)
+        sendJson(ex, "{\"error\":\"YouTube respondió " + code + " al pedir el vídeo\"}", 502)
+        return
+    }
+    pipeUpstream(ex, conn, code, r.mime)
+}
+
+// ---- HLS: las listas se reescriben para que todo pase por este servidor
+private fun proxyUrl(u: String): String = "/hls?u=" + URLEncoder.encode(u, "UTF-8")
+
+private fun absolutize(base: String, ref: String): String =
     try {
-        val path = ex.requestURI.path
+        URI(base).resolve(ref).toString()
+    } catch (e: Exception) {
+        ref
+    }
+
+private val uriAttr = Regex("URI=\"([^\"]+)\"")
+
+private fun rewritePlaylist(base: String, text: String): String {
+    val sb = StringBuilder()
+    for (raw in text.split("\n")) {
+        val l = raw.trimEnd('\r')
+        if (l.isBlank()) {
+            sb.append('\n')
+            continue
+        }
+        if (l.startsWith("#")) {
+            sb.append(uriAttr.replace(l) { m -> "URI=\"" + proxyUrl(absolutize(base, m.groupValues[1])) + "\"" })
+        } else {
+            sb.append(proxyUrl(absolutize(base, l)))
+        }
+        sb.append('\n')
+    }
+    return sb.toString()
+}
+
+private fun handleHls(ex: HttpExchange, target: String) {
+    val conn = openUpstream(ex, target)
+    val code = conn.responseCode
+    if (code >= 400) {
+        log("hls: YouTube respondió " + code + " para " + target.take(90))
+        sendJson(ex, "{\"error\":\"YouTube respondió " + code + " (lista HLS)\"}", 502)
+        return
+    }
+    val ctype = conn.contentType ?: ""
+    val maybePlaylist =
+        ctype.contains("mpegurl", ignoreCase = true) || target.contains(".m3u8") || target.contains("hls_")
+    if (maybePlaylist) {
+        val bytes = conn.inputStream.use { it.readBytes() }
+        val head = String(bytes, 0, minOf(bytes.size, 16), Charsets.UTF_8)
+        if (head.trimStart().startsWith("#EXTM3U")) {
+            val out = rewritePlaylist(conn.url.toString(), String(bytes, Charsets.UTF_8))
+            send(ex, 200, "application/vnd.apple.mpegurl", out.toByteArray(Charsets.UTF_8))
+        } else {
+            send(ex, code, if (ctype.isEmpty()) "application/octet-stream" else ctype, bytes)
+        }
+        return
+    }
+    pipeUpstream(ex, conn, code, "video/MP2T")
+}
+
+private fun handle(ex: HttpExchange) {
+    var path = ""
+    try {
+        path = ex.requestURI.path
         val params = parseQuery(ex.requestURI.rawQuery)
         when (path) {
             "/api/ping" -> sendJson(ex, "{\"ok\":true,\"version\":" + q(VERSION) + "}")
-            "/api/home" -> sendJson(ex, homeJson(params["refresh"] == "1"))
-            "/api/search" -> sendJson(ex, searchJson(params["q"] ?: ""))
-            "/api/video" -> sendJson(ex, videoJson(params["url"] ?: error("falta url")))
+            "/api/home" -> {
+                log("tendencias")
+                sendJson(ex, homeJson(params["refresh"] == "1"))
+            }
+            "/api/search" -> {
+                log("buscar: " + params["q"])
+                sendJson(ex, searchJson(params["q"] ?: ""))
+            }
+            "/api/video" -> {
+                log("abrir: " + params["url"])
+                sendJson(ex, videoJson(params["url"] ?: error("falta url")))
+            }
             "/stream" -> handleStream(ex, params["url"] ?: error("falta url"))
+            "/hls" -> handleHls(ex, params["u"] ?: error("falta u"))
             else -> serveStatic(ex, path)
         }
     } catch (e: Throwable) {
+        log("ERROR en " + path + ": " + e.javaClass.simpleName + ": " + e.message)
         try {
             sendJson(ex, "{\"error\":" + q(e.javaClass.simpleName + ": " + e.message) + "}", 500)
         } catch (x: Throwable) {
