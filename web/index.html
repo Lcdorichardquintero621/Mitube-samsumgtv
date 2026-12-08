@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MiTube</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <div id="top">
+    <div id="logo" class="focusable" tabindex="0">
+      <span class="mark"><span class="tri"></span></span>
+      <span class="name"><span class="mi">Mi</span><span class="tube">Tube</span></span>
+    </div>
+    <input id="q" class="focusable" type="text" placeholder="Buscar" autocomplete="off">
+    <button id="go" class="focusable">Ir</button>
+    <button id="auto" class="focusable">Auto: Sí</button>
+    <span id="ver"></span>
+  </div>
+  <div id="status"></div>
+  <div id="content"></div>
+</div>
+
+<div id="player" class="hidden">
+  <video id="v"></video>
+  <div id="pinfo" class="hidden">
+    <div id="ptitle"></div>
+    <div id="ptime"></div>
+    <div id="phelp">OK: pausa · ◄ ►: ±10 s · ▼: siguiente · Atrás: salir</div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

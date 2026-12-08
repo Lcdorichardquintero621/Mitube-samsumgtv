@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MiTube</title>
+<style>
+  body { margin: 0; background: #ffffff; color: #111111; font-family: Arial, Helvetica, sans-serif; }
+  #box { max-width: 1100px; margin: 0 auto; padding: 90px 40px; }
+  .mark { display: inline-block; width: 64px; height: 64px; border-radius: 16px; background: #25B057;
+    position: relative; vertical-align: middle; margin-right: 14px; }
+  .tri { position: absolute; left: 25px; top: 16px; width: 0; height: 0; border-style: solid;
+    border-width: 16px 0 16px 26px; border-color: transparent transparent transparent #ffffff; }
+  h1 { font-size: 56px; margin: 0 0 30px 0; }
+  .mi { color: #000000; } .tube { color: #1DB954; }
+  p { font-size: 26px; color: #444444; }
+  input { width: 100%; box-sizing: border-box; font-size: 32px; padding: 16px 20px; border: 2px solid #999999;
+    border-radius: 8px; margin: 12px 0 20px 0; }
+  button { font-size: 30px; padding: 16px 40px; border: 0; border-radius: 34px; background: #6750A4; color: #ffffff; }
+  input:focus, button:focus { outline: 6px solid #1DB954; outline-offset: 3px; }
+  #msg { font-size: 24px; margin-top: 22px; color: #b00020; min-height: 32px; }
+</style>
+</head>
+<body>
+<div id="box">
+  <h1><span class="mark"><span class="tri"></span></span><span class="mi">Mi</span><span class="tube">Tube</span></h1>
+  <p>Escribe la dirección que muestra el servidor MiTube en tu PC<br>(por ejemplo 192.168.1.50 o http://192.168.1.50:8787)</p>
+  <input id="server" type="text" placeholder="192.168.1.50" autocomplete="off">
+  <button id="connect">Conectar</button>
+  <div id="msg"></div>
+</div>
+
+<script>
+(function () {
+  var KEY = 'mitube.server';
+  var input = document.getElementById('server');
+  var btn = document.getElementById('connect');
+  var msg = document.getElementById('msg');
+
+  function normalize(v) {
+    v = (v || '').replace(/\s+/g, '');
+    if (!v) { return ''; }
+    if (!/^https?:\/\//i.test(v)) { v = 'http://' + v; }
+    var hostPart = v.replace(/^https?:\/\//i, '');
+    if (!/:\d+/.test(hostPart.split('/')[0])) {
+      v = v.replace(/\/+$/, '') + ':8787';
+    }
+    return v.replace(/\/+$/, '');
+  }
+
+  function ping(base, ok, fail) {
+    var done = false;
+    function end(f, a) { if (!done) { done = true; f(a); } }
+    var x = new XMLHttpRequest();
+    x.open('GET', base + '/api/ping', true);
+    x.timeout = 5000;
+    x.onreadystatechange = function () {
+      if (x.readyState !== 4) { return; }
+      if (x.status === 200) { end(ok); } else { end(fail); }
+    };
+    x.onerror = function () { end(fail); };
+    x.ontimeout = function () { end(fail); };
+    x.send();
+  }
+
+  function connect(auto) {
+    var base = normalize(input.value);
+    if (!base) { msg.textContent = 'Escribe la dirección del servidor'; return; }
+    msg.style.color = '#444444';
+    msg.textContent = 'Conectando con ' + base + ' …';
+    ping(base, function () {
+      try { localStorage.setItem(KEY, base); } catch (e) {}
+      window.location.href = base + '/';
+    }, function () {
+      msg.style.color = '#b00020';
+      msg.textContent = (auto ? 'No se pudo conectar con ' + base + '. ' : 'No se pudo conectar. ') +
+        'Comprueba que el servidor esté abierto en el PC y que la TV esté en la misma red.';
+      input.focus();
+    });
+  }
+
+  btn.onclick = function () { connect(false); };
+
+  document.addEventListener('keydown', function (e) {
+    var k = e.keyCode;
+    if (k === 40) { btn.focus(); e.preventDefault(); }
+    else if (k === 38) { input.focus(); e.preventDefault(); }
+    else if (k === 13 && document.activeElement === btn) { connect(false); e.preventDefault(); }
+    else if (k === 10009) {
+      try { window.tizen.application.getCurrentApplication().exit(); } catch (err) {}
+    }
+  });
+
+  var saved = '';
+  try { saved = localStorage.getItem(KEY) || ''; } catch (e) {}
+  if (saved) { input.value = saved; connect(true); } else { input.focus(); }
+})();
+</script>
+</body>
+</html>

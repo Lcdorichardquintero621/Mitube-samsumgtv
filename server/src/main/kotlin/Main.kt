@@ -1,0 +1,303 @@
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import org.schabi.newpipe.extractor.MediaFormat
+import org.schabi.newpipe.extractor.NewPipe
+import org.schabi.newpipe.extractor.ServiceList
+import org.schabi.newpipe.extractor.stream.StreamInfo
+import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.URL
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.util.Calendar
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+
+private const val VERSION = "1.0"
+private const val UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
+
+// ---------------------------------------------------------------- JSON a mano
+private fun q(s: String?): String {
+    val t = s ?: ""
+    val sb = StringBuilder("\"")
+    for (c in t) {
+        when (c) {
+            '\\' -> sb.append("\\\\")
+            '"' -> sb.append("\\\"")
+            '\n' -> sb.append("\\n")
+            '\r' -> sb.append("\\r")
+            '\t' -> sb.append("\\t")
+            else -> if (c < ' ') sb.append(String.format("\\u%04x", c.code)) else sb.append(c)
+        }
+    }
+    return sb.append('"').toString()
+}
+
+private fun itemJson(i: StreamInfoItem): String {
+    val thumb = i.thumbnails.maxByOrNull { it.height }?.url ?: ""
+    return "{" +
+        "\"url\":" + q(i.url) + "," +
+        "\"title\":" + q(i.name) + "," +
+        "\"uploader\":" + q(i.uploaderName) + "," +
+        "\"views\":" + i.viewCount + "," +
+        "\"duration\":" + i.duration + "," +
+        "\"thumb\":" + q(thumb) +
+        "}"
+}
+
+private fun itemsJson(list: List<StreamInfoItem>): String =
+    list.joinToString(",", "[", "]") { itemJson(it) }
+
+// ---------------------------------------------------------------- YouTube (NewPipeExtractor)
+private fun loadSectionItems(keys: List<String>, query: String): List<StreamInfoItem> {
+    // 1) Si YouTube ofrece una lista oficial con ese tema, se usa
+    try {
+        val kl = ServiceList.YouTube.kioskList
+        val id = kl.availableKiosks.firstOrNull { k -> keys.any { k.contains(it, ignoreCase = true) } }
+        if (id != null) {
+            val ex = kl.getExtractorById(id, null)
+            ex.fetchPage()
+            val items = ex.initialPage.items.filterIsInstance<StreamInfoItem>()
+            if (items.isNotEmpty()) return items.take(12)
+        }
+    } catch (e: Throwable) {
+        // sigue con la búsqueda
+    }
+    // 2) Si no, búsqueda por tema ordenada por número de vistas
+    return try {
+        val se = ServiceList.YouTube.getSearchExtractor(query)
+        se.fetchPage()
+        se.initialPage.items.filterIsInstance<StreamInfoItem>()
+            .sortedByDescending { it.viewCount }
+            .take(12)
+    } catch (e: Throwable) {
+        emptyList()
+    }
+}
+
+@Volatile
+private var homeCache: Pair<Long, String>? = null
+
+private fun homeJson(force: Boolean): String {
+    val now = System.currentTimeMillis()
+    val cached = homeCache
+    if (!force && cached != null && now - cached.first < 10 * 60 * 1000L) return cached.second
+
+    val year = Calendar.getInstance().get(Calendar.YEAR)
+    val defs = listOf(
+        Triple("Música", listOf("music"), "música más escuchada $year"),
+        Triple("Juegos", listOf("gaming", "game"), "videojuegos gameplay $year"),
+        Triple("Humor", listOf("comed", "funny", "humor"), "videos graciosos humor $year")
+    )
+    val pool = Executors.newFixedThreadPool(3)
+    try {
+        val futures = defs.map { d ->
+            d.first to pool.submit(Callable<List<StreamInfoItem>> { loadSectionItems(d.second, d.third) })
+        }
+        val sections = futures
+            .map { f ->
+                f.first to (try {
+                    f.second.get()
+                } catch (e: Throwable) {
+                    emptyList<StreamInfoItem>()
+                })
+            }
+            .filter { it.second.isNotEmpty() }
+        val json = sections.joinToString(",", "{\"sections\":[", "]}") { s ->
+            "{\"title\":" + q(s.first) + ",\"items\":" + itemsJson(s.second) + "}"
+        }
+        if (sections.isNotEmpty()) homeCache = now to json
+        return json
+    } finally {
+        pool.shutdown()
+    }
+}
+
+private fun searchJson(query: String): String {
+    val ex = ServiceList.YouTube.getSearchExtractor(query)
+    ex.fetchPage()
+    val items = ex.initialPage.items.filterIsInstance<StreamInfoItem>()
+    return "{\"items\":" + itemsJson(items) + "}"
+}
+
+private class Resolved(
+    val url: String,
+    val mime: String,
+    val proxied: Boolean,
+    val title: String,
+    val related: List<StreamInfoItem>,
+    val expires: Long
+)
+
+private val resolvedCache = ConcurrentHashMap<String, Resolved>()
+
+private fun resolve(videoUrl: String): Resolved {
+    val now = System.currentTimeMillis()
+    val c = resolvedCache[videoUrl]
+    if (c != null && c.expires > now) return c
+
+    val info = StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
+    val related = info.relatedItems.filterIsInstance<StreamInfoItem>()
+    // La TV reproduce mejor MP4 (H.264 + AAC) con audio y vídeo juntos
+    val mp4 = info.videoStreams.filter { it.format == MediaFormat.MPEG_4 }.maxByOrNull { it.height }
+    val best = mp4 ?: info.videoStreams.maxByOrNull { it.height }
+    val expires = now + 30 * 60 * 1000L
+    val r = if (best != null) {
+        Resolved(best.content, best.format?.mimeType ?: "video/mp4", true, info.name, related, expires)
+    } else {
+        val hls = info.hlsUrl
+        if (hls.isNullOrEmpty()) error("No hay stream reproducible")
+        Resolved(hls, "application/vnd.apple.mpegurl", false, info.name, related, expires)
+    }
+    resolvedCache[videoUrl] = r
+    return r
+}
+
+private fun videoJson(videoUrl: String): String {
+    val r = resolve(videoUrl)
+    val streamPath =
+        if (r.proxied) "/stream?url=" + URLEncoder.encode(videoUrl, "UTF-8") else r.url
+    return "{\"title\":" + q(r.title) + ",\"stream\":" + q(streamPath) +
+        ",\"related\":" + itemsJson(r.related) + "}"
+}
+
+// ---------------------------------------------------------------- HTTP
+private fun send(ex: HttpExchange, code: Int, type: String, body: ByteArray) {
+    ex.responseHeaders.add("Content-Type", type)
+    ex.responseHeaders.add("Access-Control-Allow-Origin", "*")
+    ex.responseHeaders.add("Cache-Control", "no-store")
+    ex.sendResponseHeaders(code, body.size.toLong())
+    ex.responseBody.use { it.write(body) }
+}
+
+private fun sendJson(ex: HttpExchange, json: String, code: Int = 200) =
+    send(ex, code, "application/json; charset=utf-8", json.toByteArray(Charsets.UTF_8))
+
+private fun parseQuery(raw: String?): Map<String, String> {
+    val out = HashMap<String, String>()
+    if (raw.isNullOrEmpty()) return out
+    for (part in raw.split("&")) {
+        val i = part.indexOf('=')
+        if (i <= 0) continue
+        out[URLDecoder.decode(part.substring(0, i), "UTF-8")] =
+            URLDecoder.decode(part.substring(i + 1), "UTF-8")
+    }
+    return out
+}
+
+private fun contentType(name: String): String = when {
+    name.endsWith(".html") -> "text/html; charset=utf-8"
+    name.endsWith(".css") -> "text/css; charset=utf-8"
+    name.endsWith(".js") -> "application/javascript; charset=utf-8"
+    name.endsWith(".png") -> "image/png"
+    name.endsWith(".ico") -> "image/x-icon"
+    else -> "application/octet-stream"
+}
+
+private fun serveStatic(ex: HttpExchange, path: String) {
+    val name = if (path == "/" || path.isEmpty()) "index.html" else path.removePrefix("/")
+    if (name.contains("..")) {
+        send(ex, 404, "text/plain", "no".toByteArray())
+        return
+    }
+    val stream = Resolved::class.java.getResourceAsStream("/web/$name")
+    if (stream == null) {
+        send(ex, 404, "text/plain", "no encontrado".toByteArray())
+        return
+    }
+    val bytes = stream.use { it.readBytes() }
+    send(ex, 200, contentType(name), bytes)
+}
+
+private fun handleStream(ex: HttpExchange, videoUrl: String) {
+    val r = resolve(videoUrl)
+    val conn = URL(r.url).openConnection() as HttpURLConnection
+    conn.connectTimeout = 15000
+    conn.readTimeout = 30000
+    conn.setRequestProperty("User-Agent", UA)
+    val range = ex.requestHeaders.getFirst("Range")
+    if (range != null) conn.setRequestProperty("Range", range)
+
+    val code = conn.responseCode
+    if (code >= 400) {
+        resolvedCache.remove(videoUrl)
+        sendJson(ex, "{\"error\":\"YouTube respondió $code\"}", 502)
+        return
+    }
+    val h = ex.responseHeaders
+    h.add("Content-Type", r.mime)
+    h.add("Accept-Ranges", "bytes")
+    h.add("Access-Control-Allow-Origin", "*")
+    val contentRange = conn.getHeaderField("Content-Range")
+    if (contentRange != null) h.add("Content-Range", contentRange)
+    val len = conn.contentLengthLong
+    ex.sendResponseHeaders(code, if (len > 0) len else 0L)
+    try {
+        conn.inputStream.use { input -> input.copyTo(ex.responseBody, 64 * 1024) }
+    } catch (e: IOException) {
+        // la TV cerró la conexión (por ejemplo al saltar en el vídeo): es normal
+    }
+}
+
+private fun handle(ex: HttpExchange) {
+    try {
+        val path = ex.requestURI.path
+        val params = parseQuery(ex.requestURI.rawQuery)
+        when (path) {
+            "/api/ping" -> sendJson(ex, "{\"ok\":true,\"version\":" + q(VERSION) + "}")
+            "/api/home" -> sendJson(ex, homeJson(params["refresh"] == "1"))
+            "/api/search" -> sendJson(ex, searchJson(params["q"] ?: ""))
+            "/api/video" -> sendJson(ex, videoJson(params["url"] ?: error("falta url")))
+            "/stream" -> handleStream(ex, params["url"] ?: error("falta url"))
+            else -> serveStatic(ex, path)
+        }
+    } catch (e: Throwable) {
+        try {
+            sendJson(ex, "{\"error\":" + q(e.javaClass.simpleName + ": " + e.message) + "}", 500)
+        } catch (x: Throwable) {
+            // la respuesta ya había empezado
+        }
+    } finally {
+        ex.close()
+    }
+}
+
+private fun localAddresses(): List<String> {
+    val out = ArrayList<String>()
+    val ifs = NetworkInterface.getNetworkInterfaces()
+    while (ifs != null && ifs.hasMoreElements()) {
+        val ni = ifs.nextElement()
+        if (!ni.isUp || ni.isLoopback) continue
+        val addrs = ni.inetAddresses
+        while (addrs.hasMoreElements()) {
+            val a = addrs.nextElement()
+            if (a is java.net.Inet4Address) {
+                val host = a.hostAddress
+                if (host != null) out.add(host)
+            }
+        }
+    }
+    return out
+}
+
+fun main(args: Array<String>) {
+    val port = args.firstOrNull()?.toIntOrNull() ?: 8787
+    NewPipe.init(ServerDownloader())
+
+    val server = HttpServer.create(InetSocketAddress(port), 0)
+    server.createContext("/") { ex -> handle(ex) }
+    server.executor = Executors.newCachedThreadPool()
+    server.start()
+
+    println("==============================================")
+    println(" Servidor MiTube $VERSION en marcha")
+    println(" En la TV escribe una de estas direcciones:")
+    for (ip in localAddresses()) println("    http://$ip:$port")
+    println(" (Deja esta ventana abierta mientras veas MiTube)")
+    println("==============================================")
+}
