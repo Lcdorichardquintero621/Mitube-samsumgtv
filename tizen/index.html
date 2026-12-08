@@ -91,9 +91,13 @@
     }
   });
 
+  // Dirección del servidor en tu PC (la de tu red de casa). Se puede cambiar en la pantalla.
+  var DEFAULT_SERVER = 'http://192.168.18.32:8787';
   var saved = '';
   try { saved = localStorage.getItem(KEY) || ''; } catch (e) {}
-  if (saved) { input.value = saved; connect(true); } else { input.focus(); }
+  if (!saved) { saved = DEFAULT_SERVER; }
+  input.value = saved;
+  connect(true);
 })();
 </script>
 </body>
