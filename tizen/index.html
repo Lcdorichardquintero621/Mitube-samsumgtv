@@ -91,13 +91,35 @@
     }
   });
 
+  function leaveApp() {
+    try { window.tizen.application.getCurrentApplication().exit(); } catch (err) {}
+  }
+
+  // ¿Se llegó aquí con el botón Atrás desde MiTube? Entonces se sale de la app.
+  var navType = '';
+  try {
+    var entries = performance.getEntriesByType ? performance.getEntriesByType('navigation') : null;
+    if (entries && entries.length) { navType = entries[0].type; }
+  } catch (e1) {}
+  var cameBack = navType === 'back_forward' ||
+    (window.performance && performance.navigation && performance.navigation.type === 2);
+  window.addEventListener('pageshow', function (ev) { if (ev.persisted) { leaveApp(); } });
+
   // Dirección del servidor en tu PC (la de tu red de casa). Se puede cambiar en la pantalla.
   var DEFAULT_SERVER = 'http://192.168.18.32:8787';
   var saved = '';
-  try { saved = localStorage.getItem(KEY) || ''; } catch (e) {}
+  try { saved = localStorage.getItem(KEY) || ''; } catch (e2) {}
   if (!saved) { saved = DEFAULT_SERVER; }
   input.value = saved;
-  connect(true);
+
+  if (cameBack) {
+    leaveApp();
+    msg.style.color = '#444444';
+    msg.textContent = 'Pulsa OK en Conectar para volver a MiTube';
+    btn.focus();
+  } else {
+    connect(true);
+  }
 })();
 </script>
 </body>

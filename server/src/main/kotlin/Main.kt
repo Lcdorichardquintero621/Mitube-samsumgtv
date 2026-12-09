@@ -144,9 +144,10 @@ private class Resolved(
 
 private val resolvedCache = ConcurrentHashMap<String, Resolved>()
 
-private fun resolve(videoUrl: String): Resolved {
+private fun resolve(videoUrl: String, preferMp4: Boolean): Resolved {
+    val key = videoUrl + (if (preferMp4) "|mp4" else "|auto")
     val now = System.currentTimeMillis()
-    val c = resolvedCache[videoUrl]
+    val c = resolvedCache[key]
     if (c != null && c.expires > now) return c
 
     val info = StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
@@ -162,7 +163,12 @@ private fun resolve(videoUrl: String): Resolved {
     val mp4 = info.videoStreams.filter { it.format == MediaFormat.MPEG_4 }.maxByOrNull { it.height }
     val best = mp4 ?: info.videoStreams.maxByOrNull { it.height }
     val expires = now + 30 * 60 * 1000L
-    val r = if (best != null) {
+    // "Auto": HLS adapta la calidad sola (hasta 1080p si YouTube lo ofrece).
+    // "MP4": un solo archivo con audio y vídeo, de calidad más baja pero muy compatible.
+    val useHls = !preferMp4 && !hls.isNullOrEmpty()
+    val r = if (useHls) {
+        Resolved(hls, "application/vnd.apple.mpegurl", "hls", "auto", info.name, related, expires)
+    } else if (best != null) {
         Resolved(
             best.content, best.format?.mimeType ?: "video/mp4", "mp4",
             best.height.toString() + "p", info.name, related, expires
@@ -176,12 +182,12 @@ private fun resolve(videoUrl: String): Resolved {
         )
     }
     log("  -> modo " + r.mode + " " + r.label)
-    resolvedCache[videoUrl] = r
+    resolvedCache[key] = r
     return r
 }
 
-private fun videoJson(videoUrl: String): String {
-    val r = resolve(videoUrl)
+private fun videoJson(videoUrl: String, preferMp4: Boolean): String {
+    val r = resolve(videoUrl, preferMp4)
     val streamPath =
         if (r.mode == "mp4") "/stream?url=" + URLEncoder.encode(videoUrl, "UTF-8")
         else "/hls?u=" + URLEncoder.encode(r.url, "UTF-8")
@@ -265,11 +271,11 @@ private fun pipeUpstream(ex: HttpExchange, conn: HttpURLConnection, code: Int, m
 }
 
 private fun handleStream(ex: HttpExchange, videoUrl: String) {
-    val r = resolve(videoUrl)
+    val r = resolve(videoUrl, true)
     val conn = openUpstream(ex, r.url)
     val code = conn.responseCode
     if (code >= 400) {
-        resolvedCache.remove(videoUrl)
+        resolvedCache.remove(videoUrl + "|mp4")
         log("stream: YouTube respondió " + code)
         sendJson(ex, "{\"error\":\"YouTube respondió " + code + " al pedir el vídeo\"}", 502)
         return
@@ -349,7 +355,7 @@ private fun handle(ex: HttpExchange) {
             }
             "/api/video" -> {
                 log("abrir: " + params["url"])
-                sendJson(ex, videoJson(params["url"] ?: error("falta url")))
+                sendJson(ex, videoJson(params["url"] ?: error("falta url"), params["prefer"] == "mp4"))
             }
             "/stream" -> handleStream(ex, params["url"] ?: error("falta url"))
             "/hls" -> handleHls(ex, params["u"] ?: error("falta u"))

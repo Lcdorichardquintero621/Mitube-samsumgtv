@@ -15,6 +15,10 @@
     autoplay: true,
     playerOpen: false,
     lastFocus: null,
+    current: null,
+    fallbackTried: false,
+    preferMp4: false,
+    mode: '',
     dirty: false,
     infoTimer: null
   };
@@ -202,9 +206,20 @@
     return m + ':' + (r < 10 ? '0' : '') + r;
   }
 
+  function qualityText() {
+    var v = $('v');
+    var base = state.mode === 'hls' ? 'Auto' : 'MP4';
+    return v.videoHeight ? (v.videoHeight + 'p · ' + base) : base;
+  }
+
+  function timeText() {
+    var v = $('v');
+    return fmtTime(v.currentTime) + ' / ' + fmtTime(v.duration) + ' · ' + qualityText() + (v.paused ? ' (en pausa)' : '');
+  }
+
   function showInfo() {
     var v = $('v');
-    $('ptime').textContent = fmtTime(v.currentTime) + ' / ' + fmtTime(v.duration) + (v.paused ? '  (en pausa)' : '');
+    $('ptime').textContent = timeText();
     $('pinfo').className = '';
     if (state.infoTimer) { clearTimeout(state.infoTimer); }
     state.infoTimer = setTimeout(function () { $('pinfo').className = 'hidden'; }, 4000);
@@ -219,8 +234,24 @@
     }
   }
 
+  function videoPath(url, preferMp4) {
+    return '/api/video?url=' + encodeURIComponent(url) + (preferMp4 ? '&prefer=mp4' : '');
+  }
+
   function failPlayback(msg) {
     var mode = state.mode || '?';
+    if (mode === 'hls' && !state.fallbackTried && state.current && state.playerOpen) {
+      // La calidad automática falló: se prueba una vez con MP4
+      state.fallbackTried = true;
+      destroyHls();
+      setStatus('La calidad automática falló, probando MP4…');
+      api(videoPath(state.current.url, true), function (err, data) {
+        if (err) { closePlayer(); setStatus('Error: ' + err); return; }
+        setStatus('');
+        startPlayback(data.stream, data.mode);
+      });
+      return;
+    }
     closePlayer();
     setStatus('No se pudo reproducir (' + mode + '): ' + msg);
   }
@@ -275,7 +306,9 @@
 
   function playItem(item) {
     setStatus('Cargando vídeo…');
-    api('/api/video?url=' + encodeURIComponent(item.url), function (err, data) {
+    state.current = item;
+    state.fallbackTried = false;
+    api(videoPath(item.url, state.preferMp4), function (err, data) {
       if (err) { setStatus('Error: ' + err); return; }
       setStatus('');
       state.related = data.related || [];
@@ -293,7 +326,9 @@
     }
     if (!next) { setStatus('No hay más vídeos relacionados'); closePlayer(); return; }
     setStatus('Cargando siguiente…');
-    api('/api/video?url=' + encodeURIComponent(next.url), function (err, data) {
+    state.current = next;
+    state.fallbackTried = false;
+    api(videoPath(next.url, state.preferMp4), function (err, data) {
       if (err) { setStatus('Error: ' + err); closePlayer(); return; }
       setStatus('');
       state.related = data.related || [];
@@ -393,6 +428,10 @@
       state.autoplay = !state.autoplay;
       $('auto').textContent = 'Auto: ' + (state.autoplay ? 'Sí' : 'No');
     };
+    $('quality').onclick = function () {
+      state.preferMp4 = !state.preferMp4;
+      $('quality').textContent = 'Calidad: ' + (state.preferMp4 ? 'MP4' : 'Auto');
+    };
     var v = $('v');
     v.addEventListener('ended', function () {
       if (state.autoplay) { playNext(); } else { closePlayer(); }
@@ -403,9 +442,11 @@
       failPlayback('error del reproductor ' + code);
     });
     v.addEventListener('timeupdate', function () {
-      if ($('pinfo').className === '') {
-        $('ptime').textContent = fmtTime(v.currentTime) + ' / ' + fmtTime(v.duration) + (v.paused ? '  (en pausa)' : '');
-      }
+      if ($('pinfo').className === '') { $('ptime').textContent = timeText(); }
+    });
+    v.addEventListener('loadedmetadata', function () { showInfo(); });
+    v.addEventListener('resize', function () {
+      if ($('pinfo').className === '') { $('ptime').textContent = timeText(); }
     });
     api('/api/ping', function (err, data) {
       if (!err && data) { $('ver').textContent = 'servidor v' + data.version; }
