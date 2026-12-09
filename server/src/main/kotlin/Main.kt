@@ -295,10 +295,9 @@ private fun absolutize(base: String, ref: String): String =
 
 private val uriAttr = Regex("URI=\"([^\"]+)\"")
 
-private fun rewritePlaylist(base: String, text: String): String {
+private fun rewriteLines(base: String, lines: List<String>): String {
     val sb = StringBuilder()
-    for (raw in text.split("\n")) {
-        val l = raw.trimEnd('\r')
+    for (l in lines) {
         if (l.isBlank()) {
             sb.append('\n')
             continue
@@ -311,6 +310,68 @@ private fun rewritePlaylist(base: String, text: String): String {
         sb.append('\n')
     }
     return sb.toString()
+}
+
+private class Variant(
+    val info: String,
+    val uri: String,
+    val height: Int,
+    val bandwidth: Long,
+    val codecs: String
+)
+
+private val resRegex = Regex("RESOLUTION=(\\d+)x(\\d+)")
+private val bwRegex = Regex("(?<![A-Z-])BANDWIDTH=(\\d+)")
+private val codecsRegex = Regex("CODECS=\"([^\"]*)\"")
+private const val MAX_HEIGHT = 1080
+
+// Lista principal: en vez de dejar que la TV elija (y se quede en 144p), se entrega solo
+// la mejor calidad H.264 de hasta 1080p.
+private fun rewriteMaster(base: String, lines: List<String>): String {
+    val variants = ArrayList<Variant>()
+    val others = ArrayList<String>()
+    var i = 0
+    while (i < lines.size) {
+        val l = lines[i]
+        if (l.startsWith("#EXT-X-I-FRAME-STREAM-INF")) {
+            i++
+            continue
+        }
+        if (l.startsWith("#EXT-X-STREAM-INF")) {
+            var j = i + 1
+            while (j < lines.size && (lines[j].isBlank() || lines[j].startsWith("#"))) j++
+            if (j < lines.size) {
+                val h = resRegex.find(l)?.groupValues?.get(2)?.toIntOrNull() ?: 0
+                val bw = bwRegex.find(l)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                val codecs = codecsRegex.find(l)?.groupValues?.get(1) ?: ""
+                variants.add(Variant(l, lines[j], h, bw, codecs))
+                i = j + 1
+                continue
+            }
+        }
+        others.add(l)
+        i++
+    }
+    val h264 = variants.filter { it.codecs.contains("avc1") }
+    val pool = if (h264.isNotEmpty()) h264 else variants
+    val capped = pool.filter { it.height in 1..MAX_HEIGHT }
+    val best = (if (capped.isNotEmpty()) capped else pool)
+        .maxWithOrNull(compareBy<Variant>({ it.height }, { it.bandwidth }))
+    log(
+        "  HLS variantes: " + variants.joinToString(", ") { it.height.toString() + "p" } +
+            " -> elegida " + (if (best != null) best.height.toString() + "p" else "ninguna")
+    )
+    if (best == null) return rewriteLines(base, lines)
+    val sb = StringBuilder(rewriteLines(base, others))
+    sb.append(best.info).append('\n')
+    sb.append(proxyUrl(absolutize(base, best.uri))).append('\n')
+    return sb.toString()
+}
+
+private fun rewritePlaylist(base: String, text: String): String {
+    val lines = text.split("\n").map { it.trimEnd('\r') }
+    return if (lines.any { it.startsWith("#EXT-X-STREAM-INF") }) rewriteMaster(base, lines)
+    else rewriteLines(base, lines)
 }
 
 private fun handleHls(ex: HttpExchange, target: String) {
