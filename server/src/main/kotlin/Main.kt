@@ -20,7 +20,7 @@ import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
-private const val VERSION = "1.0"
+private const val VERSION = "1.1"
 private const val UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
 
@@ -61,30 +61,66 @@ private fun itemsJson(list: List<StreamInfoItem>): String =
     list.joinToString(",", "[", "]") { itemJson(it) }
 
 // ---------------------------------------------------------------- YouTube (NewPipeExtractor)
-private fun loadSectionItems(keys: List<String>, query: String): List<StreamInfoItem> {
-    // 1) Si YouTube ofrece una lista oficial con ese tema, se usa
+private class Topic(val title: String, val keys: List<String>, val queries: List<String>)
+
+// Varias búsquedas por tema: cada vez se eligen otras, así el contenido cambia
+private fun topics(year: Int): List<Topic> = listOf(
+    Topic(
+        "Música", listOf("music"),
+        listOf(
+            "música más escuchada $year", "salsa $year", "reguetón $year", "cumbia $year",
+            "baladas románticas $year", "pop hits $year", "bachata $year", "rock en español",
+            "música para bailar $year", "mix música latina $year"
+        )
+    ),
+    Topic(
+        "Juegos", listOf("gaming", "game"),
+        listOf(
+            "videojuegos gameplay $year", "minecraft $year", "fortnite $year", "gta gameplay",
+            "roblox $year", "free fire $year", "ea fc $year", "call of duty gameplay",
+            "mejores juegos $year", "gameplay en español"
+        )
+    ),
+    Topic(
+        "Humor", listOf("comed", "funny", "humor"),
+        listOf(
+            "videos graciosos $year", "comedia stand up español", "bromas graciosas",
+            "memes videos $year", "mejores momentos graciosos", "chistes y humor",
+            "videos de risa", "caídas graciosas", "parodias $year", "humor en español"
+        )
+    )
+)
+
+private fun loadSectionItems(keys: List<String>, queries: List<String>): List<StreamInfoItem> {
+    val pool = ArrayList<StreamInfoItem>()
+    // 1) Si YouTube ofrece una lista oficial con ese tema, se suma
     try {
         val kl = ServiceList.YouTube.kioskList
         val id = kl.availableKiosks.firstOrNull { k -> keys.any { k.contains(it, ignoreCase = true) } }
         if (id != null) {
             val ex = kl.getExtractorById(id, null)
             ex.fetchPage()
-            val items = ex.initialPage.items.filterIsInstance<StreamInfoItem>()
-            if (items.isNotEmpty()) return items.take(12)
+            pool.addAll(ex.initialPage.items.filterIsInstance<StreamInfoItem>())
         }
     } catch (e: Throwable) {
-        // sigue con la búsqueda
+        // sigue con las búsquedas
     }
-    // 2) Si no, búsqueda por tema ordenada por número de vistas
-    return try {
-        val se = ServiceList.YouTube.getSearchExtractor(query)
-        se.fetchPage()
-        se.initialPage.items.filterIsInstance<StreamInfoItem>()
-            .sortedByDescending { it.viewCount }
-            .take(12)
-    } catch (e: Throwable) {
-        emptyList()
+    // 2) Dos búsquedas elegidas al azar entre muchas
+    for (query in queries.shuffled().take(2)) {
+        try {
+            val se = ServiceList.YouTube.getSearchExtractor(query)
+            se.fetchPage()
+            pool.addAll(se.initialPage.items.filterIsInstance<StreamInfoItem>())
+        } catch (e: Throwable) {
+            // si una búsqueda falla, se usan las demás
+        }
     }
+    // De lo más visto, se muestran 12 al azar
+    return pool.distinctBy { it.url }
+        .sortedByDescending { it.viewCount }
+        .take(24)
+        .shuffled()
+        .take(12)
 }
 
 @Volatile
@@ -93,18 +129,13 @@ private var homeCache: Pair<Long, String>? = null
 private fun homeJson(force: Boolean): String {
     val now = System.currentTimeMillis()
     val cached = homeCache
-    if (!force && cached != null && now - cached.first < 10 * 60 * 1000L) return cached.second
+    if (!force && cached != null && now - cached.first < 3 * 60 * 1000L) return cached.second
 
     val year = Calendar.getInstance().get(Calendar.YEAR)
-    val defs = listOf(
-        Triple("Música", listOf("music"), "música más escuchada $year"),
-        Triple("Juegos", listOf("gaming", "game"), "videojuegos gameplay $year"),
-        Triple("Humor", listOf("comed", "funny", "humor"), "videos graciosos humor $year")
-    )
     val pool = Executors.newFixedThreadPool(3)
     try {
-        val futures = defs.map { d ->
-            d.first to pool.submit(Callable<List<StreamInfoItem>> { loadSectionItems(d.second, d.third) })
+        val futures = topics(year).map { t ->
+            t.title to pool.submit(Callable<List<StreamInfoItem>> { loadSectionItems(t.keys, t.queries) })
         }
         val sections = futures
             .map { f ->
